@@ -134,7 +134,10 @@ impl AtomicBuffer {
 
     #[inline]
     pub fn bounds_check(&self, idx: Index, len: Index) {
-        assert!((idx + len) <= self.len)
+        assert!(idx >= 0, "negative index: {}", idx);
+        assert!(len >= 0, "negative length: {}", len);
+        let end = idx.checked_add(len).expect("index + length overflows Index");
+        assert!(end <= self.len, "out of bounds: {} > {}", end, self.len);
     }
 
     #[inline]
@@ -273,8 +276,18 @@ impl AtomicBuffer {
         unsafe {
             let src_ptr = src_buffer.at(src_offset);
             let dest_ptr = self.at(offset);
-            // TODO: check that memory regions are actually not overlapping, otherwise UB!
-            std::ptr::copy_nonoverlapping(src_ptr, dest_ptr, length as usize);
+            // `copy_nonoverlapping` is UB if the ranges overlap; fall back to `copy`
+            // (which supports overlap) whenever the two byte ranges share any memory.
+            let src_start = src_ptr as usize;
+            let dest_start = dest_ptr as usize;
+            let len = length as usize;
+            let overlaps = src_start < dest_start.wrapping_add(len)
+                && dest_start < src_start.wrapping_add(len);
+            if overlaps {
+                std::ptr::copy(src_ptr, dest_ptr, len);
+            } else {
+                std::ptr::copy_nonoverlapping(src_ptr, dest_ptr, len);
+            }
         }
     }
 
@@ -479,5 +492,61 @@ mod tests {
 
         assert_eq!(read_str.as_bytes().len(), 9);
         assert_eq!(read_str.as_bytes(), test_string); // as_bytes() returns string body without trailing zero
+    }
+
+    #[test]
+    #[should_panic(expected = "overflow")]
+    fn bounds_check_rejects_overflow() {
+        // Without checked arithmetic, i32::MAX + 1 would wrap to a negative
+        // value and the <= self.len assert would pass, letting the caller
+        // walk off the end of the buffer.
+        let mut data: Vec<u8> = vec![0; 8];
+        let buffer = AtomicBuffer::new(data.as_mut_ptr(), 8);
+        buffer.bounds_check(Index::MAX, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "negative index")]
+    fn bounds_check_rejects_negative_index() {
+        // A negative idx with a matching positive len produces a nominally
+        // valid sum but a negative pointer offset, which is UB.
+        let mut data: Vec<u8> = vec![0; 8];
+        let buffer = AtomicBuffer::new(data.as_mut_ptr(), 8);
+        buffer.bounds_check(-4, 8);
+    }
+
+    #[test]
+    #[should_panic(expected = "negative length")]
+    fn bounds_check_rejects_negative_length() {
+        let mut data: Vec<u8> = vec![0; 8];
+        let buffer = AtomicBuffer::new(data.as_mut_ptr(), 8);
+        buffer.bounds_check(0, -1);
+    }
+
+    #[test]
+    fn copy_from_handles_overlapping_self_copy() {
+        // Copying a buffer onto itself with overlapping ranges must not use
+        // `copy_nonoverlapping`; the forward-shift pattern below is the
+        // classic case where the two implementations disagree.
+        let mut data: Vec<u8> = (0u8..8).collect();
+        let buffer = AtomicBuffer::new(data.as_mut_ptr(), 8);
+
+        // Shift bytes [0..4] forward into [2..6]: expected result is
+        // [0, 1, 0, 1, 2, 3, 6, 7].
+        buffer.copy_from(2, &buffer, 0, 4);
+
+        assert_eq!(buffer.as_slice(), &[0, 1, 0, 1, 2, 3, 6, 7]);
+    }
+
+    #[test]
+    fn copy_from_still_works_for_disjoint_buffers() {
+        let mut src_data: Vec<u8> = (10u8..18).collect();
+        let mut dst_data: Vec<u8> = vec![0; 8];
+        let src = AtomicBuffer::new(src_data.as_mut_ptr(), 8);
+        let dst = AtomicBuffer::new(dst_data.as_mut_ptr(), 8);
+
+        dst.copy_from(0, &src, 0, 8);
+
+        assert_eq!(dst.as_slice(), &[10, 11, 12, 13, 14, 15, 16, 17]);
     }
 }
